@@ -1,0 +1,62 @@
+{
+  "name": "@hostwolf/sdk",
+  "version": "0.15.2",
+  "description": "Official TypeScript SDK for the Hostwolf API: projects, apps, deployments, managed databases, storage volumes and autoscaling.",
+  "homepage": "https://hostwolf.net/developers/sdk",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "hostwolf",
+    "paas",
+    "deploy",
+    "docker",
+    "sdk",
+    "api",
+    "typescript"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc -p . --noEmit",
+    "prepublishOnly": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsup": "^8.3.5",
+    "typescript": "^5.7.2"
+  },
+  "license": "MIT",
+  "author": "Kewlify LLC <support@hostwolf.net>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HostWolf/hostwolf-js.git"
+  },
+  "bugs": {
+    "url": "https://github.com/HostWolf/hostwolf-js/issues",
+    "email": "support@hostwolf.net"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
