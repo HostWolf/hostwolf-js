@@ -108,6 +108,14 @@ export class HostwolfAppsError extends Error {
     get isCapacity() {
         return this.code === 'capacity';
     }
+    /**
+     * True when repeating the same request later can work: a 429 (including `capacity_rate_limited`) or a 503 (`starting`, `capacity`, ...).
+     * Wait `retryAfter` seconds when it is set and send the SAME Idempotency-Key. A 409 (`limit`, `capacity`) is never retryable: the team
+     * cap or the budget has to change first. The client already retries these for you where that is safe (`maxRetries`).
+     */
+    get isRetryable() {
+        return this.status === 429 || this.status === 503;
+    }
     /** True for a 429 `capacity_rate_limited`: new capacity is limited right now (the hourly purchase cap); `retryAfter` is the seconds until the next slot. Nothing was created or charged; retry with the SAME idempotency key. */
     get isCapacityRateLimited() {
         return this.status === 429 && this.code === 'capacity_rate_limited';

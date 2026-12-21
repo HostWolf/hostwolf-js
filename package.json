@@ -1,6 +1,6 @@
 {
   "name": "@hostwolf/sdk",
-  "version": "0.15.2",
+  "version": "0.16.0",
   "description": "Official TypeScript SDK for the Hostwolf API: projects, apps, deployments, managed databases, storage volumes and autoscaling.",
   "homepage": "https://hostwolf.net/developers/sdk",
   "type": "module",

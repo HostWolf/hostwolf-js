@@ -22,6 +22,16 @@ export interface Me {
     token: { id: number | null; name: string | null; abilities: string[]; expires_at: string | null; last_used_at: string | null };
 }
 
+/** The calling token (`GET /token`): what it can do. Never the secret. */
+export interface TokenInfo {
+    name: string;
+    abilities: string[];
+    /** True when the token holds only read abilities: every route that changes something answers 403 for it. */
+    read_only: boolean;
+    team_id: number;
+    expires_at: string | null;
+}
+
 export interface Team {
     id: number;
     name: string;

@@ -123,6 +123,7 @@ import type {
     TeamInvitation,
     TeamMember,
     Me,
+    TokenInfo,
     TeamMemberRole,
     TeamRole,
     VolumeBackupSchedule,
@@ -281,6 +282,10 @@ export class TeamsResource extends Resource {
     /** The team the token belongs to. */
     current(): Promise<Team> {
         return this.http.get('/team');
+    }
+    /** What the calling token can do: its abilities and whether it is read-only. Works for a token with any ability. */
+    token(): Promise<TokenInfo> {
+        return this.http.get('/token');
     }
     /** Who the token acts as: the user, the team and the user's role in it, and the token itself (name, abilities, expiry, last use; never the secret). */
     me(): Promise<Me> {
@@ -1152,7 +1157,7 @@ export class ServersResource extends Resource {
     }
 
     /**
-     * Order one or more VPS, paid from account credit by the hour. An Idempotency-Key is generated
+     * Order one or more VPS, paid from account credit and billed per started hour, from creation until deletion. An Idempotency-Key is generated
      * when you leave it out; reuse the same key on retries. Returns the servers from the 202 body.
      * Throws before the request when `os` and `snapshot_id` are both set or both missing.
      */
@@ -1164,7 +1169,7 @@ export class ServersResource extends Resource {
     /**
      * Order an app server, database server, storage server or VPS.
      * App, database and storage orders return `checkout_url` when account credit does not cover the first month.
-     * A VPS is paid from account credit by the hour and `checkout_url` is null.
+     * A VPS is paid from account credit, billed per started hour, from creation until deletion, and `checkout_url` is null.
      * An Idempotency-Key is generated when you leave it out; reuse the same key on retries.
      */
     async order(input: CreateServerInput, opts: { idempotencyKey?: string } = {}): Promise<ServerOrder> {
