@@ -50,9 +50,9 @@ Resources are addressed by their `uuid`; responses use the API's own field names
 
 ## Links
 
-- [SDK documentation and reference](https://hostwolf.net/developers/sdk)
-- [REST API reference](https://hostwolf.net/developers/api)
+- [SDK documentation and reference](https://app.hostwolf.net/developers/sdk)
+- [REST API reference](https://app.hostwolf.net/developers/api)
 - [MCP server](https://github.com/HostWolf/hostwolf-mcp) (`npx -y @hostwolf/mcp`) and [command-line tool](https://github.com/HostWolf/hostwolf-cli) (`npm i -g @hostwolf/cli`)
-- [Release notes](https://hostwolf.net/developers/changelog)
+- [Release notes](https://app.hostwolf.net/developers/changelog)
 
 MIT licence. Copyright (c) 2026 Kewlify LLC.

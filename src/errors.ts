@@ -21,6 +21,11 @@ export class HostwolfAppsError extends Error {
     readonly body: unknown;
     /** Seconds until the request is allowed again (from `Retry-After`), on 429/503s. */
     readonly retryAfter: number | null;
+    /**
+     * The Idempotency-Key the failed call was sent with, also one the SDK generated. After a timeout or a lost answer,
+     * repeat the call with `{ idempotencyKey: err.idempotencyKey }` so it cannot order or create twice.
+     */
+    idempotencyKey?: string;
 
     constructor(status: number, message: string, extra: { code?: string | null; errors?: Record<string, string[]>; body?: unknown; retryAfter?: number | null } = {}) {
         super(message);
@@ -64,7 +69,7 @@ export class HostwolfAppsError extends Error {
         if (fieldText && !message.includes(fieldText) && !(said && Object.keys(errors).length === 1)) message = `${message} (${fieldText})`;
         if (typeof body === 'string' && status >= 500 && !body.trim().startsWith('<')) message = body.slice(0, 300);
         // The code is `code` where the API sends one, else the `error` string of the slices answers ({ error: 'starting', message, retry_after_s }).
-        const code = typeof body?.code === 'string' ? body.code : typeof body?.error === 'string' && /^[a-z][a-z0-9_]*$/.test(body.error) ? body.error : null;
+        const code = typeof body?.code === 'string' ? body.code : typeof body?.error_code === 'string' ? body.error_code : typeof body?.error === 'string' && /^[a-z][a-z0-9_]*$/.test(body.error) ? body.error : null;
         if (retryAfter === null && typeof body?.retry_after_s === 'number' && body.retry_after_s >= 0) retryAfter = Math.ceil(body.retry_after_s);
         return new HostwolfAppsError(status, message, { code, errors, body, retryAfter });
     }

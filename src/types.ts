@@ -340,6 +340,8 @@ export interface PurchasedServer {
     /** The uuid used by `/servers` and app creation (app servers only). */
     server_uuid: string | null;
     created_at: string | null;
+    /** Set only by `servers.create()` on an order that is waiting for payment: the payment page. The server is not created until it is paid. */
+    checkout_url?: string | null;
     /** VPS: whether automatic backups are on, and their state. */
     backups?: boolean;
     backups_status?: 'off' | 'enabling' | 'on' | 'disabling' | (string & {});
@@ -2078,7 +2080,7 @@ export interface CustomDomain {
     /** For an unverified domain the TXT verification record comes first. */
     dns_records: CustomDomainDnsRecord[];
     cache?: { static_files: boolean; respects_cache_control: boolean; last_purged_at: string | null };
-    /** Currently 0: included at no extra charge. */
+    /** What this domain costs a month. */
     monthly_price: number;
     error: string | null;
     checked_at: string | null;
@@ -2371,11 +2373,11 @@ export interface ImportSliceImageInput { source: string; workspace?: string; pul
 export interface SliceBuild {
     id: string;
     status: 'running' | 'succeeded' | 'failed' | 'timeout' | 'cancelled';
-    image_id?: string;
-    image_ref?: string;
-    digest?: string;
-    error?: string;
-    labels?: Record<string, string>;
+    image_id?: string | null;
+    image_ref?: string | null;
+    digest?: string | null;
+    error?: string | null;
+    labels?: Record<string, string> | null;
     created_at?: string;
     ended_at?: string | null;
 }

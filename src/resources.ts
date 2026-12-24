@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { HostwolfAppsError } from './errors.js';
 import { paginateOffset, type HttpClient, type Page } from './http.js';
 import type {
@@ -189,7 +189,28 @@ import { METRICS_INCLUDES, PRODUCTION_ALERT_EVENTS, VPS_ALERT_EVENTS } from './t
 import type { MetricsInclude } from './types.js';
 import type { ApplicationTag, GithubAppSummary, PreviewDeployment } from './types.js';
 
-const enc = encodeURIComponent;
+/** One path segment. `.` and `..` would be collapsed by the URL and turn a small delete into deleting the parent. */
+const enc = (value: string | number): string => {
+    const s = String(value);
+    if (s === '.' || s === '..') throw new HostwolfAppsError(0, `"${s}" is not a valid id.`, { code: 'bad_request' });
+    return encodeURIComponent(s);
+};
+
+/** A read inside a long wait: one dropped connection, 429 or 5xx does not end a wait for work that goes on. Five in a row do. */
+async function patient<T>(read: () => Promise<T>): Promise<T> {
+    for (let failures = 1; ; failures++) {
+        try {
+            return await read();
+        } catch (err) {
+            const passing = err instanceof HostwolfAppsError && (err.status === 429 || err.status >= 500 || ['network_error', 'timeout'].includes(err.code));
+            if (!passing || failures >= 5) throw err;
+            await new Promise((r) => setTimeout(r, Math.min((err as HostwolfAppsError).retryAfter ?? failures, 30) * 1000));
+        }
+    }
+}
+
+/** File transfers (up to 64 MiB and account exports) get ten minutes, not the client's request timeout. */
+const FILE_TIMEOUT_MS = 10 * 60_000;
 
 /**
  * The `include` query of a metrics read: the wanted histories, comma-separated, in the caller's order. A value outside
@@ -219,15 +240,20 @@ function dataOf<T>(r: T[] | { data?: T[] } | null | undefined): T[] {
     return Array.isArray(r) ? r : (r?.data ?? []);
 }
 
-function newKey(): string | undefined {
-    return globalThis.crypto?.randomUUID?.();
+/** A restore that has not started yet carries the year-1 time `0001-01-01T00:00:00Z`: no start time to compare. */
+function started(restore: { started_at?: string | null }): boolean {
+    return !!restore.started_at && !restore.started_at.startsWith('0001-');
+}
+
+function newKey(): string {
+    return randomUUID();
 }
 
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9-]{8,64}$/;
 
 /** An Idempotency-Key of 8-64 letters, digits or dashes. A UUID is generated when none is passed. */
 function idempotencyKey(given?: string): string {
-    const key = (given ?? newKey() ?? '').trim();
+    const key = (given ?? newKey()).trim();
     if (!IDEMPOTENCY_KEY.test(key)) throw new Error('Idempotency-Key must be 8-64 letters, digits or dashes.');
     return key;
 }
@@ -460,7 +486,6 @@ export class ApplicationsResource extends Resource {
     removeTag(id: string, tag: string): Promise<unknown> { return this.http.delete(`/applications/${enc(id)}/tags/${enc(tag)}`); }
     clone(id: string, input: { destination_uuid: string; name?: string | null; clone_volumes?: boolean }): Promise<unknown> { return this.http.post(`/applications/${enc(id)}/clone`, input); }
     move(id: string, environmentUuid: string): Promise<unknown> { return this.http.post(`/applications/${enc(id)}/move`, { environment_uuid: environmentUuid }); }
-    migrate(id: string, input: { destination_uuid: string; migrate_volumes?: boolean }): Promise<unknown> { return this.http.post(`/applications/${enc(id)}/migrate`, input); }
     setSecretManager(id: string, input: { integration_token_uuid: string; settings?: Record<string, unknown> }): Promise<unknown> { return this.http.patch(`/applications/${enc(id)}/secret-manager`, input); }
 
     /** Every application of the team, optionally filtered by tag name. */
@@ -581,7 +606,7 @@ export class ApplicationsResource extends Resource {
     updateStorage(uuid: string, input: { uuid?: string; id?: number; type: 'persistent' | 'file'; name?: string; mount_path?: string; content?: string; is_preview_suffix_enabled?: boolean }): Promise<Storage> {
         return this.http.patch(`/applications/${enc(uuid)}/storages`, input);
     }
-    /** Delete a volume or file mount (its data is lost). */
+    /** Remove a volume or mount. A volume's files stay on the server until the app is deleted; a file or directory mount's files are deleted at once. */
     deleteStorage(uuid: string, storageUuid: string): Promise<Message> {
         return this.http.delete(`/applications/${enc(uuid)}/storages/${enc(storageUuid)}`);
     }
@@ -949,7 +974,8 @@ export class DeploymentsResource extends Resource {
         const r: any = await this.http.post('/deploy', undefined, {
             query: { uuid: list(opts.uuid), tag: list(opts.tag), force: opts.force, pull_request_id: opts.pullRequestId, docker_tag: opts.dockerTag },
         });
-        return r?.deployments ?? [];
+        // A deploy by tag answers `{message, details}`; by uuid `{deployments}`.
+        return r?.deployments ?? r?.details ?? [];
     }
 
     /**
@@ -966,7 +992,7 @@ export class DeploymentsResource extends Resource {
             if (opts.signal?.aborted) throw new HostwolfAppsError(0, 'Wait aborted', { code: 'aborted' });
             let d: Deployment | null = null;
             try {
-                d = await this.get(deploymentUuid);
+                d = await patient(() => this.get(deploymentUuid));
             } catch (err) {
                 // A deployment row can take a moment to appear right after queueing.
                 if (!(err instanceof HostwolfAppsError && err.status === 404 && last === '')) throw err;
@@ -1157,19 +1183,25 @@ export class ServersResource extends Resource {
     }
 
     /**
-     * Order one or more VPS, paid from account credit and billed per started hour, from creation until deletion. An Idempotency-Key is generated
+     * Order one or more VPS, billed per started hour, from creation until deletion. An Idempotency-Key is generated
      * when you leave it out; reuse the same key on retries. Returns the servers from the 202 body.
+     * A team that pays from credit needs a full month of the price in it: the VPS is created at once, or, with less, the call throws 402
+     * `insufficient_credit` and nothing is ordered. A team without a credit account (or with a suspended one) gets, where card payments are
+     * available, an order that is WAITING FOR PAYMENT: the returned server has `status: 'pending'` and `checkout_url`, and nothing is created until that page is paid
+     * (one VPS per call; an unpaid order expires after 24 hours). Always check `checkout_url`.
      * Throws before the request when `os` and `snapshot_id` are both set or both missing.
      */
     async create(input: CreateVpsInput, opts: { idempotencyKey?: string } = {}): Promise<PurchasedServer[]> {
-        const ordered = await this.order({ kind: 'vps', ...input }, opts);
-        return ordered.servers;
+        const { servers, checkout_url } = await this.order({ kind: 'vps', ...input }, opts);
+        return checkout_url ? servers.map((s) => ({ ...s, checkout_url })) : servers;
     }
 
     /**
      * Order an app server, database server, storage server or VPS.
      * App, database and storage orders return `checkout_url` when account credit does not cover the first month.
-     * A VPS is paid from account credit, billed per started hour, from creation until deletion, and `checkout_url` is null.
+     * A VPS is billed per started hour, from creation until deletion. A team that pays from credit pays for it from there (`checkout_url` null; too
+     * little credit is 402 `insufficient_credit`); a team without a credit account, or with a suspended one, gets `checkout_url`, and the VPS is
+     * waiting for payment until that page is paid.
      * An Idempotency-Key is generated when you leave it out; reuse the same key on retries.
      */
     async order(input: CreateServerInput, opts: { idempotencyKey?: string } = {}): Promise<ServerOrder> {
@@ -1294,13 +1326,13 @@ export class VolumesResource extends Resource {
     create(serverUuid: string, input: CreateVolumeInput, opts: ConfirmOptions & { idempotencyKey?: string } = {}): Promise<Volume> {
         const key = opts.idempotencyKey ?? newKey();
         return this.http.post(`/hostwolf/servers/${enc(serverUuid)}/volumes`, { ...input, ...(opts.confirm ? { confirm: true } : {}) },
-            { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+            { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /** Enlarge a volume (never shrinks; the file system grows online). Needs `confirm: true`. */
     resize(serverUuid: string, volumeId: string, sizeGb: number, opts: ConfirmOptions = {}): Promise<Volume> {
         return this.update(serverUuid, volumeId, { size_gb: sizeGb }, opts);
     }
-    /** Turn nightly backups on (`confirm: true`: billed per GB stored) or off (backups are deleted after 7 days). */
+    /** Turn nightly backups on (`confirm: true`: billed per GB stored) or off (the existing backups can no longer be restored). */
     setBackups(serverUuid: string, volumeId: string, on: boolean, opts: ConfirmOptions = {}): Promise<Volume> {
         return this.update(serverUuid, volumeId, { backups: on }, opts);
     }
@@ -1359,14 +1391,27 @@ export class VolumesResource extends Resource {
     /**
      * Poll until the volume reaches one of `states` (default ready). Throws code `volume_failed`
      * when it fails or is deleted, `timeout` when it takes longer than `timeoutMs` (default 10 min).
+     * A volume keeps its last restore, so a failed one counts only when this wait saw it running or it
+     * finished after the wait began. If you start waiting later, pass `restore` (the restore you mean).
      */
-    async waitFor(volumeId: string, opts: { states?: string[]; timeoutMs?: number; intervalMs?: number; signal?: AbortSignal } = {}): Promise<Volume> {
+    async waitFor(volumeId: string, opts: { states?: string[]; timeoutMs?: number; intervalMs?: number; signal?: AbortSignal; restore?: { backup_id?: string | null; started_at?: string | null } | null } = {}): Promise<Volume> {
         const states = opts.states ?? ['ready'];
-        const deadline = Date.now() + (opts.timeoutMs ?? 10 * 60_000);
+        const began = Date.now();
+        const deadline = began + (opts.timeoutMs ?? 10 * 60_000);
+        const meant = opts.restore;
+        let sawRestore = false;
         for (;;) {
             if (opts.signal?.aborted) throw new HostwolfAppsError(0, 'Wait aborted', { code: 'aborted' });
-            const volume = await this.get(volumeId);
-            if (states.includes(volume.status) && !(volume.status === 'ready' && volume.restore?.status === 'running')) return volume;
+            const volume = await patient(() => this.get(volumeId));
+            // A restore starts as `pending` while the volume still reads `ready`.
+            const restoring = volume.status === 'ready' && ['pending', 'running'].includes(volume.restore?.status as string);
+            sawRestore ||= restoring || volume.status === 'restoring';
+            const last = volume.restore;
+            const ours = sawRestore
+                || Date.parse(last?.finished_at ?? '') >= began
+                || (!!meant && !!last && (started(meant) && started(last) ? meant.started_at === last.started_at : !!meant.backup_id && meant.backup_id === last.backup_id));
+            if (volume.status === 'ready' && last?.status === 'failed' && ours) throw new HostwolfAppsError(0, `The restore of volume ${volumeId} failed.`, { code: 'volume_failed', body: volume });
+            if (states.includes(volume.status) && !restoring) return volume;
             if (['failed', 'deleted'].includes(volume.status) && !states.includes(volume.status)) {
                 throw new HostwolfAppsError(0, `Volume ${volumeId} is ${volume.status}.`, { code: 'volume_failed', body: volume });
             }
@@ -1412,7 +1457,7 @@ export class VpsSnapshotsResource extends Resource {
     create(serverUuid: string, input: { name?: string } = {}, opts: { idempotencyKey?: string } = {}): Promise<VpsSnapshot> {
         const key = opts.idempotencyKey ?? newKey();
         return this.http.post(`/hostwolf/servers/${enc(serverUuid)}/snapshots`, input.name ? { name: input.name } : {},
-            { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+            { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /** Delete a snapshot for good; its billing stops. Needs `{ confirm: true }`; without it nothing is sent. */
     delete(snapshotId: string, opts: ConfirmOptions = {}): Promise<VpsActionResult> {
@@ -1705,7 +1750,7 @@ export class AccountExportsResource extends Resource {
      */
     async downloadTo(id: string, path: string, opts: WaitForAccountExportOptions = {}): Promise<{ path: string; bytes: number }> {
         const link = await this.downloadUrl(id, opts);
-        const res = await this.http.openSigned(link);
+        const res = await this.http.openSigned(link, { timeoutMs: FILE_TIMEOUT_MS });
         const { createWriteStream } = await import('node:fs');
         const { rename, rm } = await import('node:fs/promises');
         const { Readable } = await import('node:stream');
@@ -1917,13 +1962,13 @@ export class ManagedDatabasesResource extends Resource {
      * `monthly_price`; refused with 422 when the server now costs more). No credit is 402 `insufficient_credit`.
      */
     create(input: { engine: string; version?: '16' | '17'; extensions?: ('vector' | 'postgis' | 'pg_trgm' | 'uuid-ossp' | 'citext' | 'hstore' | 'pgcrypto' | 'unaccent' | 'pg_stat_statements')[]; tier: string; placement: { kind: 'included' | 'own' | 'new'; server_uuid?: string; server_id?: string; size?: import('./types.js').ServerSize | (string & {}); city?: string }; confirm?: boolean; expected_monthly_price?: number; /** The most you accept to pay per month (with placement `new`, or growable storage): a higher live price is refused with 409 `price_changed`. */ max_price_monthly?: number; name?: string; /** 'required': refuse (409 `endpoint_tier_unavailable`) where the database server's location does not offer the endpoint tier, instead of running on the direct path. Default 'auto'. */ endpoint_tier?: 'auto' | 'required'; /** true: every address may connect (the password and TLS are the only gate). Default (omitted): only your team's own servers; add other addresses with `setTrustedSources`. */ open_to_everyone?: boolean }, opts: { idempotencyKey?: string } = {}): Promise<ManagedDatabase> {
-        const key = opts.idempotencyKey ?? globalThis.crypto?.randomUUID?.();
-        return this.http.post('/managed-databases', input, { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+        const key = opts.idempotencyKey ?? randomUUID();
+        return this.http.post('/managed-databases', input, { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /** Adds extensions as the database administrator; never removes customer objects. */
     enableExtensions(uuid: string, extensions: ('vector' | 'postgis' | 'pg_trgm' | 'uuid-ossp' | 'citext' | 'hstore' | 'pgcrypto' | 'unaccent' | 'pg_stat_statements')[], opts: { idempotencyKey?: string; confirmRestart?: boolean } = {}): Promise<ManagedDatabaseOperation> {
-        const key = opts.idempotencyKey ?? globalThis.crypto?.randomUUID?.();
-        return this.http.post(`/managed-databases/${enc(uuid)}/extensions`, { extensions, ...(opts.confirmRestart ? { confirm_restart: true } : {}) }, { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+        const key = opts.idempotencyKey ?? randomUUID();
+        return this.http.post(`/managed-databases/${enc(uuid)}/extensions`, { extensions, ...(opts.confirmRestart ? { confirm_restart: true } : {}) }, { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /**
      * What upgrading this Postgres 16 database to 17 would do: free, how long writes pause
@@ -1942,10 +1987,10 @@ export class ManagedDatabasesResource extends Resource {
      * (it restores into a new Postgres 16 database). `confirm: true` after showing the customer the
      * quote; follow it with `waitUntilReady` and check `version`. Pass the same `idempotencyKey` when retrying.
      */
-    upgrade(uuid: string, opts: { confirm: boolean; idempotencyKey?: string }): Promise<ManagedDatabaseOperation> {
+    upgrade(uuid: string, opts: { confirm: boolean; idempotencyKey?: string; executionMode?: 'live' | 'paused' }): Promise<ManagedDatabaseOperation> {
         if (opts.confirm !== true) throw new HostwolfAppsError(0, 'Pass { confirm: true } after showing the customer the upgradeQuote.', { code: 'confirm_required' });
-        const key = opts.idempotencyKey ?? globalThis.crypto?.randomUUID?.();
-        return this.http.post(`/managed-databases/${enc(uuid)}/upgrade`, { to: '17', confirm: true }, { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+        const key = opts.idempotencyKey ?? randomUUID();
+        return this.http.post(`/managed-databases/${enc(uuid)}/upgrade`, { to: '17', confirm: true, ...(opts.executionMode ? { execution_mode: opts.executionMode } : {}) }, { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /**
      * Poll until the database is `ready` (new databases take a few minutes).
@@ -1955,9 +2000,9 @@ export class ManagedDatabasesResource extends Resource {
         const deadline = Date.now() + (opts.timeoutMs ?? 15 * 60_000);
         for (;;) {
             if (opts.signal?.aborted) throw new HostwolfAppsError(0, 'Wait aborted', { code: 'aborted' });
-            const db = await this.get(uuid);
+            const db = await patient(() => this.get(uuid));
             if (db.status === 'ready') return db;
-            if (['failed', 'deleted', 'deleting'].includes(db.status)) {
+            if (['failed', 'error', 'deleted', 'deleting'].includes(db.status)) {
                 throw new HostwolfAppsError(0, `Database ${uuid} is ${db.status}.`, { code: 'database_failed', body: db });
             }
             const interval = opts.intervalMs ?? 10_000;
@@ -2002,7 +2047,7 @@ export class ManagedDatabasesResource extends Resource {
         const target = input.target ?? 'new';
         if (target === 'same' && input.confirm !== true) throw new HostwolfAppsError(0, 'Pass { confirm: true }: restoring over the same database replaces its data (a verified safety copy is taken first).', { code: 'confirm_required' });
         if (target === 'new' && !input.placement) throw new HostwolfAppsError(0, 'A restore into a new database needs a placement: { kind: "included", server_uuid } or { kind: "own", server_id }.', { code: 'placement_required' });
-        const key = opts.idempotencyKey ?? globalThis.crypto?.randomUUID?.();
+        const key = opts.idempotencyKey ?? randomUUID();
         return this.http.post(`/managed-databases/${enc(uuid)}/restore`, {
             point_id: input.pointId,
             target,
@@ -2012,7 +2057,7 @@ export class ManagedDatabasesResource extends Resource {
             ...(input.storage ? { storage: input.storage } : {}),
             ...(input.growMaxGb !== undefined ? { grow_max_gb: input.growMaxGb } : {}),
             ...(target === 'same' ? { confirm: true } : {}),
-        }, { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+        }, { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /** Start an extra backup now (nightly backups run anyway). */
     backup(uuid: string): Promise<Message> {
@@ -2033,10 +2078,10 @@ export class ManagedDatabasesResource extends Resource {
      * GB); the connection URL never changes; a failed move is never billed. Pass the
      * same `idempotencyKey` when retrying.
      */
-    async move(uuid: string, target: MoveTarget, opts: { confirm: boolean; idempotencyKey?: string }): Promise<ManagedDatabaseMoveResult> {
+    async move(uuid: string, target: MoveTarget, opts: { confirm: boolean; idempotencyKey?: string; executionMode?: 'live' | 'paused' }): Promise<ManagedDatabaseMoveResult> {
         if (opts.confirm !== true) throw new HostwolfAppsError(0, 'Pass { confirm: true } after showing the customer the moveQuote price.', { code: 'confirm_required' });
-        const key = opts.idempotencyKey ?? globalThis.crypto?.randomUUID?.();
-        return this.http.post(`/managed-databases/${enc(uuid)}/move`, { target, confirm: true }, { headers: { 'Idempotency-Key': key } });
+        const key = opts.idempotencyKey ?? randomUUID();
+        return this.http.post(`/managed-databases/${enc(uuid)}/move`, { target, confirm: true, ...(opts.executionMode ? { execution_mode: opts.executionMode } : {}) }, { headers: { 'Idempotency-Key': key } });
     }
     /**
      * What turning on high availability for this database costs: its server stays and two
@@ -2064,9 +2109,9 @@ export class ManagedDatabasesResource extends Resource {
     enableHa(uuid: string, opts: { confirm: boolean; expectedTotalPrice?: number; maxPriceMonthly?: number; idempotencyKey?: string }): Promise<ManagedDatabaseHaChange> {
         if (opts.confirm !== true) throw new HostwolfAppsError(0, 'Pass { confirm: true } after showing the customer the haQuote prices.', { code: 'confirm_required' });
         if (opts.expectedTotalPrice !== undefined && !(opts.expectedTotalPrice >= 0)) throw new HostwolfAppsError(0, 'expectedTotalPrice must be 0 or more (the total_monthly_price of the quote you showed).', { code: 'invalid_price' });
-        const key = opts.idempotencyKey ?? globalThis.crypto?.randomUUID?.();
+        const key = opts.idempotencyKey ?? randomUUID();
         return this.http.post(`/managed-databases/${enc(uuid)}/ha`, { confirm: true, ...(opts.expectedTotalPrice !== undefined ? { expected_total_price: opts.expectedTotalPrice } : {}), ...(opts.maxPriceMonthly !== undefined ? { max_price_monthly: opts.maxPriceMonthly } : {}) },
-            { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+            { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /**
      * The high availability state of a database: its servers, which one is the leader, and a
@@ -2083,7 +2128,7 @@ export class ManagedDatabasesResource extends Resource {
         const deadline = Date.now() + (opts.timeoutMs ?? 20 * 60_000);
         for (;;) {
             if (opts.signal?.aborted) throw new HostwolfAppsError(0, 'Wait aborted', { code: 'aborted' });
-            const ha = await this.ha(uuid);
+            const ha = await patient(() => this.ha(uuid));
             if (ha.status === 'ready') return ha;
             if (['failed', 'deleted', 'deleting', 'suspended', 'unavailable'].includes(ha.status)) {
                 throw new HostwolfAppsError(0, `High availability of ${uuid} is ${ha.status}.`, { code: 'database_failed', body: ha });
@@ -2104,8 +2149,8 @@ export class ManagedDatabasesResource extends Resource {
     switchover(uuid: string, candidate: string, opts: { confirm: boolean; idempotencyKey?: string }): Promise<ManagedDatabaseHaChange> {
         if (!candidate || typeof candidate !== 'string') throw new HostwolfAppsError(0, 'Pass the server_id of the member to make the leader (ha(uuid).members) as candidate.', { code: 'invalid_candidate' });
         if (opts.confirm !== true) throw new HostwolfAppsError(0, 'Pass { confirm: true } after telling the customer that open connections are closed.', { code: 'confirm_required' });
-        const key = opts.idempotencyKey ?? globalThis.crypto?.randomUUID?.();
-        return this.http.post(`/managed-databases/${enc(uuid)}/ha/switchover`, { candidate, confirm: true }, { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+        const key = opts.idempotencyKey ?? randomUUID();
+        return this.http.post(`/managed-databases/${enc(uuid)}/ha/switchover`, { candidate, confirm: true }, { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /**
      * The earliest and latest time this database can be restored to (UTC). `supported` is false,
@@ -2124,12 +2169,12 @@ export class ManagedDatabasesResource extends Resource {
      */
     restoreToTime(uuid: string, opts: { targetTime: string | Date; target: 'new' | 'in_place'; name?: string; confirm?: boolean; idempotencyKey?: string }): Promise<import('./types.js').ManagedDatabaseRestoreStarted> {
         if (opts.target === 'in_place' && opts.confirm !== true) throw new HostwolfAppsError(0, 'Pass { confirm: true }: an in-place restore replaces the data of this database (a safety copy is taken first).', { code: 'confirm_required' });
-        const key = opts.idempotencyKey ?? globalThis.crypto?.randomUUID?.();
+        const key = opts.idempotencyKey ?? randomUUID();
         if (key !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key)) throw new HostwolfAppsError(0, 'The Idempotency-Key of a point-in-time restore must be a UUID.', { code: 'invalid_idempotency_key' });
         const time = opts.targetTime instanceof Date ? opts.targetTime.toISOString() : opts.targetTime;
         return this.http.post(`/managed-databases/${enc(uuid)}/restore-to-time`,
             { target_time: time, target: opts.target, ...(opts.target === 'in_place' ? { confirm: true } : {}), ...(opts.name ? { name: opts.name } : {}) },
-            { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+            { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /**
      * Change the password of a database; it keeps running and its user name, host and port stay the same. The new
@@ -2140,8 +2185,8 @@ export class ManagedDatabasesResource extends Resource {
      */
     rotatePassword(uuid: string, opts: { confirm: boolean; idempotencyKey?: string }): Promise<ManagedDatabasePasswordReset> {
         if (opts.confirm !== true) throw new HostwolfAppsError(0, 'Pass { confirm: true }: the password of the database is changed.', { code: 'confirm_required' });
-        const key = opts.idempotencyKey ?? globalThis.crypto?.randomUUID?.();
-        return this.http.post(`/managed-databases/${enc(uuid)}/rotate-password`, { confirm: true }, { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+        const key = opts.idempotencyKey ?? randomUUID();
+        return this.http.post(`/managed-databases/${enc(uuid)}/rotate-password`, { confirm: true }, { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /** The extra users of a database (not the main login): name, role, status. `limit` is how many a database may have; `roles` are the values `createUser` accepts. */
     users(uuid: string): Promise<ManagedDatabaseUsers> {
@@ -2156,13 +2201,13 @@ export class ManagedDatabasesResource extends Resource {
      * Refusals carry `code`: invalid_user_name, invalid_user_role, reserved_user_name (422), user_exists, user_limit, busy (409), not_available_yet (503).
      */
     createUser(uuid: string, user: { name: string; role: ManagedDatabaseUserRole }, opts: { idempotencyKey?: string } = {}): Promise<ManagedDatabaseUserSecret> {
-        const key = opts.idempotencyKey ?? globalThis.crypto?.randomUUID?.();
-        return this.http.post(`/managed-databases/${enc(uuid)}/users`, { name: user.name, role: user.role }, { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+        const key = opts.idempotencyKey ?? randomUUID();
+        return this.http.post(`/managed-databases/${enc(uuid)}/users`, { name: user.name, role: user.role }, { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /** Delete an extra user: its connections are closed and it can no longer log in. Follow `operation_id` with `operation`. Refusal codes: user_not_found (404), busy (409). */
     deleteUser(uuid: string, name: string, opts: { idempotencyKey?: string } = {}): Promise<{ message: string; operation_id: string }> {
-        const key = opts.idempotencyKey ?? globalThis.crypto?.randomUUID?.();
-        return this.http.delete(`/managed-databases/${enc(uuid)}/users/${enc(name)}`, { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+        const key = opts.idempotencyKey ?? randomUUID();
+        return this.http.delete(`/managed-databases/${enc(uuid)}/users/${enc(name)}`, { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /**
      * Give an extra user a new password. The new password is in `user.password` of the answer ONLY and is never shown again; the
@@ -2170,8 +2215,8 @@ export class ManagedDatabasesResource extends Resource {
      */
     rotateUserPassword(uuid: string, name: string, opts: { confirm: boolean; idempotencyKey?: string }): Promise<ManagedDatabaseUserSecret> {
         if (opts.confirm !== true) throw new HostwolfAppsError(0, 'Pass { confirm: true }: the password of this user is changed and the old one stops working.', { code: 'confirm_required' });
-        const key = opts.idempotencyKey ?? globalThis.crypto?.randomUUID?.();
-        return this.http.post(`/managed-databases/${enc(uuid)}/users/${enc(name)}/rotate-password`, { confirm: true }, { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+        const key = opts.idempotencyKey ?? randomUUID();
+        return this.http.post(`/managed-databases/${enc(uuid)}/users/${enc(name)}/rotate-password`, { confirm: true }, { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /**
      * Restart the database engine on the same data: a short outage (about half a minute to a few minutes), the status shows `ready`
@@ -2180,8 +2225,8 @@ export class ManagedDatabasesResource extends Resource {
      */
     restart(uuid: string, opts: { confirm: boolean; idempotencyKey?: string }): Promise<{ message: string; operation_id: string }> {
         if (opts.confirm !== true) throw new HostwolfAppsError(0, 'Pass { confirm: true }: the database is unavailable for a short while.', { code: 'confirm_required' });
-        const key = opts.idempotencyKey ?? globalThis.crypto?.randomUUID?.();
-        return this.http.post(`/managed-databases/${enc(uuid)}/restart`, { confirm: true }, { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+        const key = opts.idempotencyKey ?? randomUUID();
+        return this.http.post(`/managed-databases/${enc(uuid)}/restart`, { confirm: true }, { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /**
      * The trusted sources of a database (its IP allowlist): the addresses that may connect, whether this team's own servers
@@ -2246,8 +2291,8 @@ export class ManagedDatabasesResource extends Resource {
      */
     enableSlowQueryTracking(uuid: string, opts: { confirmRestart?: boolean; idempotencyKey?: string } = {}): Promise<ManagedDatabaseOperation | ManagedDatabaseSlowQueryTrackingEnabled> {
         if (opts.confirmRestart !== true) throw new HostwolfAppsError(0, 'Pass { confirmRestart: true }: the database restarts once to turn on slow query tracking (a short interruption, usually under a minute).', { code: 'confirm_required' });
-        const key = opts.idempotencyKey ?? globalThis.crypto?.randomUUID?.();
-        return this.http.post(`/managed-databases/${enc(uuid)}/slow-query-tracking/enable`, { confirm_restart: true }, { headers: key ? { 'Idempotency-Key': key } : {}, idempotent: !!key });
+        const key = opts.idempotencyKey ?? randomUUID();
+        return this.http.post(`/managed-databases/${enc(uuid)}/slow-query-tracking/enable`, { confirm_restart: true }, { headers: { 'Idempotency-Key': key }, idempotent: true });
     }
     /** A move, restore or backup operation: status, step, error code. */
     operation(id: string): Promise<ManagedDatabaseOperation> {
@@ -2561,7 +2606,7 @@ export class SlicesResource extends Resource {
     async waitExec(execId: string, opts: { timeoutMs?: number } = {}): Promise<SliceExec> {
         const deadline = Date.now() + (opts.timeoutMs ?? 3_600_000);
         for (;;) {
-            const e = await this.getExec(execId, { waitMs: 25_000 });
+            const e = await patient(() => this.getExec(execId, { waitMs: 25_000 }));
             if (e.state !== 'running') return e;
             if (Date.now() > deadline) throw new Error(`The command ${execId} is still running.`);
             await sleepMs(1000);
@@ -2584,9 +2629,15 @@ export class SlicesResource extends Resource {
         while (!opts.signal?.aborted) {
             const page = 'slice' in source ? await this.logs(source.slice, { since }) : 'exec' in source ? await this.execOutput(source.exec, { since }) : await this.buildLogs(source.build, { since });
             yield* page.entries;
+            const more = page.next_seq !== undefined && page.next_seq !== since && page.entries.length >= 500; // a full page: the next one is waiting
             since = page.next_seq ?? since;
             if (page.eof) return;
-            await sleepMs(opts.intervalMs ?? 2000);
+            if (more) continue;
+            await new Promise<void>((done) => {
+                const stop = () => { clearTimeout(timer); done(); };
+                const timer = setTimeout(() => { opts.signal?.removeEventListener('abort', stop); done(); }, opts.intervalMs ?? 2000);
+                opts.signal?.addEventListener('abort', stop, { once: true });
+            });
         }
     }
     /** A ticket for a live WebSocket stream of the slice's commands (`purpose` `exec`, default), of one command (`exec:<id>`) or of its log (`logs`). Open `url` right away. */
@@ -2599,10 +2650,10 @@ export class SlicesResource extends Resource {
 
     // ---- files
     /** Read one file's bytes. */
-    getFile(id: string, path: string): Promise<Uint8Array> { return this.http.get(`/hostwolf/slices/${enc(id)}/files`, { query: { path }, bytes: true }); }
+    getFile(id: string, path: string): Promise<Uint8Array> { return this.http.get(`/hostwolf/slices/${enc(id)}/files`, { query: { path }, bytes: true, timeoutMs: FILE_TIMEOUT_MS }); }
     /** Create or replace one file (up to 64 MiB); `mode` is octal such as `0644`. */
     putFile(id: string, path: string, content: string | Uint8Array, opts: SliceMutationOptions & { mode?: string } = {}): Promise<{ path: string; size: number }> {
-        return this.http.put(`/hostwolf/slices/${enc(id)}/files`, undefined, { ...sliceMutation(opts), query: { path, mode: opts.mode }, rawBody: content, contentType: 'application/octet-stream' });
+        return this.http.put(`/hostwolf/slices/${enc(id)}/files`, undefined, { ...sliceMutation(opts), query: { path, mode: opts.mode }, rawBody: content, contentType: 'application/octet-stream', timeoutMs: FILE_TIMEOUT_MS });
     }
     /** The files of a directory (default `/workspace`). */
     async listFiles(id: string, path?: string, opts: { recursive?: boolean } = {}): Promise<SliceFileEntry[]> {

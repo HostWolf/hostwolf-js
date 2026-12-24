@@ -56,7 +56,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export class HttpClient {
     readonly baseUrl: string;
-    private readonly token: string;
+    readonly #token: string;
     private readonly timeoutMs: number;
     private readonly maxRetries: number;
     private readonly maxRetryWaitMs: number;
@@ -66,7 +66,7 @@ export class HttpClient {
 
     constructor(opts: HostwolfAppsOptions) {
         if (!opts?.token) throw new Error('Hostwolf Apps: token is required (create one in the console under Keys & Tokens → API tokens)');
-        this.token = opts.token.trim();
+        this.#token = opts.token.trim();
         this.baseUrl = (opts.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '').replace(/\/api\/v1$/, '');
         const base = new URL(this.baseUrl);
         if (base.username || base.password || base.search || base.hash || !(base.protocol === 'https:' || (base.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(base.hostname)))) throw new Error('Hostwolf Apps: base URL must use HTTPS (HTTP is allowed only for localhost)');
@@ -80,7 +80,7 @@ export class HttpClient {
 
     /** Never echo the bearer token back in an error (a short test token is left alone: replacing one letter would garble the text). */
     private scrub(text: string): string {
-        return this.token.length >= 8 ? text.split(this.token).join('<token>') : text;
+        return this.#token.length >= 8 ? text.split(this.#token).join('<token>') : text;
     }
 
     url(path: string, query?: RequestOptions['query']): string {
@@ -100,8 +100,19 @@ export class HttpClient {
     }
 
     async request<T = any>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
+        try {
+            return await this.attempts<T>(method, path, opts);
+        } catch (err) {
+            // The caller needs the key to repeat the call without doing it twice, also when the SDK generated it.
+            const key = opts.headers?.['Idempotency-Key'];
+            if (key && err instanceof HostwolfAppsError) err.idempotencyKey = key;
+            throw err;
+        }
+    }
+
+    private async attempts<T>(method: string, path: string, opts: RequestOptions): Promise<T> {
         const headers: Record<string, string> = {
-            Authorization: `Bearer ${this.token}`,
+            Authorization: `Bearer ${this.#token}`,
             Accept: 'application/json',
             'User-Agent': this.userAgent,
             ...(this.language ? { 'Accept-Language': this.language } : {}),
@@ -147,13 +158,29 @@ export class HttpClient {
                 continue;
             }
 
-            if (opts.bytes && res.ok) return new Uint8Array(await res.arrayBuffer()) as T;
-            const text = await res.text();
+            // The body is read under the same rules: a cut connection or a timeout while reading is an error of this class too.
+            let data: Uint8Array | null = null;
+            let text = '';
+            try {
+                if (opts.bytes && res.ok) data = new Uint8Array(await res.arrayBuffer());
+                else text = await res.text();
+            } catch (err: any) {
+                const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+                if (canRetry && !timedOut && attempt < this.maxRetries) {
+                    await sleep(500 * 2 ** attempt * (0.5 + Math.random() * 0.5));
+                    continue;
+                }
+                throw new HostwolfAppsError(0, timedOut ? 'Request timed out' : 'Network error: the answer was cut off', { code: timedOut ? 'timeout' : 'network_error' });
+            }
+            if (data) return data as T;
             if (!res.ok) throw HostwolfAppsError.fromResponse(res.status, this.scrub(text), retryAfter);
             if (!text) return undefined as T;
             try {
                 return JSON.parse(text) as T;
             } catch {
+                // Plain text is a real answer for some calls; a web page or cut-off JSON is not.
+                const type = res.headers.get('content-type') ?? '';
+                if (/json|html/i.test(type)) throw new HostwolfAppsError(res.status, `The API answered with ${/html/i.test(type) ? 'a web page' : 'incomplete JSON'} instead of data.`, { code: 'bad_response' });
                 return text as T;
             }
         }
